@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { GoogleGenAI, Type, type Part } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, type Part } from '@google/genai';
 import {
   EXPENSE_CATEGORIES,
   type AssistantResponse,
@@ -7,6 +7,47 @@ import {
   type ExpenseCategory,
   type FixedExpense,
 } from '@/types/budget';
+
+export const maxDuration = 30;
+
+const DEFAULT_FALLBACK_MODELS = [
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-3.5-flash',
+] as const;
+
+const PER_MODEL_TIMEOUT_MS = 12_000;
+
+function sanitizeEnvValue(value: string | undefined): string {
+  if (!value) return '';
+  return value.trim().replace(/^[`'"]+|[`'"]+$/g, '').trim();
+}
+
+function getErrorStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const record = error as Record<string, unknown>;
+  if (typeof record.status === 'number') return record.status;
+  if (typeof record.code === 'number') return record.code;
+  const cause = record.cause;
+  if (cause && typeof cause === 'object') {
+    const causeRecord = cause as Record<string, unknown>;
+    if (typeof causeRecord.status === 'number') return causeRecord.status;
+  }
+  return undefined;
+}
+
+function isRetryableModelError(error: unknown): boolean {
+  const status = getErrorStatus(error);
+  if (status === 404 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return (
+    /UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|NOT_FOUND|high demand|overloaded|timeout|aborted|fetch failed/i.test(
+      message
+    )
+  );
+}
 
 interface BudgetContextPayload {
   salary?: number;
@@ -109,7 +150,7 @@ function validateAssistantResponse(raw: unknown): AssistantResponse {
 }
 
 export async function POST(request: Request) {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = sanitizeEnvValue(process.env.GEMINI_API_KEY);
   if (!apiKey) {
     return NextResponse.json(
       {
@@ -238,58 +279,92 @@ ${JSON.stringify(budgetSnapshot, null, 2)}
 
   try {
     const ai = new GoogleGenAI({ apiKey });
-    const model = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
+    const configuredModel = sanitizeEnvValue(process.env.GEMINI_MODEL);
+    const modelsToTry = Array.from(
+      new Set([
+        ...(configuredModel ? [configuredModel] : []),
+        ...DEFAULT_FALLBACK_MODELS,
+      ])
+    );
 
-    const response = await ai.models.generateContent({
-      model,
-      contents: [
-        {
-          role: 'user',
-          parts,
-        },
-      ],
-      config: {
-        systemInstruction: systemPrompt,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            intent: {
-              type: Type.STRING,
-              enum: ['add_expense', 'question', 'mixed'],
-            },
-            expensesToAdd: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING },
-                  amount: { type: Type.NUMBER },
-                  category: {
-                    type: Type.STRING,
-                    enum: [...EXPENSE_CATEGORIES],
-                  },
-                },
-                required: ['title', 'amount', 'category'],
-              },
-            },
-            reply: { type: Type.STRING },
+    const requestConfig = {
+      systemInstruction: systemPrompt,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          intent: {
+            type: Type.STRING,
+            enum: ['add_expense', 'question', 'mixed'],
           },
-          required: ['intent', 'expensesToAdd', 'reply'],
+          expensesToAdd: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                amount: { type: Type.NUMBER },
+                category: {
+                  type: Type.STRING,
+                  enum: [...EXPENSE_CATEGORIES],
+                },
+              },
+              required: ['title', 'amount', 'category'],
+            },
+          },
+          reply: { type: Type.STRING },
         },
-        temperature: 0.2,
+        required: ['intent', 'expensesToAdd', 'reply'],
       },
-    });
+      temperature: 0.2,
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.MINIMAL,
+      },
+    };
 
-    const rawText = response.text;
-    if (!rawText) {
+    let responseText: string | undefined;
+    let lastError: unknown;
+
+    for (const model of modelsToTry) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: [
+            {
+              role: 'user',
+              parts,
+            },
+          ],
+          config: {
+            ...requestConfig,
+            abortSignal: AbortSignal.timeout(PER_MODEL_TIMEOUT_MS),
+          },
+        });
+
+        if (response.text) {
+          responseText = response.text;
+          break;
+        }
+      } catch (err) {
+        lastError = err;
+        console.warn(`Gemini model "${model}" failed:`, err);
+        if (!isRetryableModelError(err)) {
+          throw err;
+        }
+      }
+    }
+
+    if (!responseText) {
+      if (lastError) {
+        throw lastError;
+      }
       return NextResponse.json(
         { error: 'لم يتم استلام رد من المساعد الذكي. حاول مرة تانية.' },
         { status: 502 }
       );
     }
 
-    const cleanedJson = stripMarkdownFences(rawText);
+    const cleanedJson = stripMarkdownFences(responseText);
     let parsed: unknown;
     try {
       parsed = JSON.parse(cleanedJson);
@@ -304,10 +379,47 @@ ${JSON.stringify(budgetSnapshot, null, 2)}
     return NextResponse.json(validated, { status: 200 });
   } catch (error) {
     console.error('Gemini assistant API error:', error);
+    const status = getErrorStatus(error);
+    const message = error instanceof Error ? error.message : String(error ?? '');
+
+    if (status === 503 || /UNAVAILABLE|high demand|overloaded/i.test(message)) {
+      return NextResponse.json(
+        {
+          error:
+            'السيرفر الذكي عليه ضغط كبير دلوقتي. حاول تبعت رسالتك مرة تانية بعد ثواني قليلة.',
+        },
+        { status: 503 }
+      );
+    }
+
+    if (status === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(message)) {
+      return NextResponse.json(
+        {
+          error:
+            'تم الوصول للحد المؤقت لطلبات Gemini API. استنى شوية وجرب مرة تانية.',
+        },
+        { status: 429 }
+      );
+    }
+
+    if (
+      status === 401 ||
+      status === 403 ||
+      /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(message)
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            'مفتاح Gemini API غير صالح أو غير مفعّل. تأكد من قيمة GEMINI_API_KEY في إعدادات البيئة.',
+        },
+        { status: 500 }
+      );
+    }
+
     return NextResponse.json(
       {
         error:
-          'حصل خطأ أثناء التواصل مع المحاسب الذكي. تأكد من مفتاح Gemini API وحاول مرة تانية.',
+          'حصل خطأ مؤقت أثناء التواصل مع المحاسب الذكي. حاول مرة تانية بعد لحظات.',
       },
       { status: 500 }
     );
